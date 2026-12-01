@@ -1,0 +1,43 @@
+MetarMap — Seeed Studio XIAO ESP32S3
+====================================
+
+This folder is the S3 firmware. Use pico/ for Raspberry Pi Pico W.
+
+PSRAM
+-----
+The XIAO ESP32S3 has PSRAM. Flash a MicroPython image built with PSRAM
+(SPIRAM) enabled for this board (SEEED_XIAO_ESP32S3 from micropython.org).
+With that image, the heap can use PSRAM without special Python calls —
+large .py modules can run without compiling to .mpy first.
+
+Power
+-----
+- XIAO ESP32S3: USB-C. Same silk holes as the C3/C6 Metar/lighthouse breakout.
+- WS2812 strip and 8x32 matrix: 5 V sized for the LED count; common GND required.
+- SSD1306 OLED: 3.3 V and GND from the XIAO pins (not a GPIO enable pin).
+  Some SSD1306 modules reverse VCC and GND; swap those two wires if needed.
+- Data pins are 3.3 V.
+
+Pins (silk label on the board)
+------------------------------
+  Function              Pad    S3 GPIO
+  Strip data            D8     7
+  LED matrix data       D3     4
+  OLED SDA              D4     5
+  OLED SCL              D5     6
+  Setup / OTA button    D1     2       hold ~3 s at boot = setup AP
+  LDR 3.3 V             D6     43
+  LDR input             D2     3
+  Motion / history PIR  D10    9       optional SR602 (active-HIGH)
+
+  Silk pads match the C3/C6 breakout. GPIO numbers here are S3 only.
+
+  Light sensor: D6 (3.3 V) -- LDR -- D2 -- 10k -- GND.
+
+Firmware version string: 1.1.59-s3
+
+Thonny
+------
+Soft reboot can hard-reset the radio for Wi-Fi recovery and drop USB.
+Create an empty file skip_soft_hard_reset on the device while using Thonny;
+delete it for normal phone-app use.
