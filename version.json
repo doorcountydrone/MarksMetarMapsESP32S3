@@ -1,5 +1,5 @@
 {
-  "version": "1.1.62",
+  "version": "1.1.63",
   "board": "xiao-esp32s3",
   "files": [
     { "name": "main.py", "url": "https://raw.githubusercontent.com/doorcountydrone/MarksMetarMapsESP32S3/main/main.py" },
@@ -8,6 +8,7 @@
     { "name": "fc_forecast.py", "url": "https://raw.githubusercontent.com/doorcountydrone/MarksMetarMapsESP32S3/main/fc_forecast.py" },
     { "name": "updater.py", "url": "https://raw.githubusercontent.com/doorcountydrone/MarksMetarMapsESP32S3/main/updater.py" },
     { "name": "boot.py", "url": "https://raw.githubusercontent.com/doorcountydrone/MarksMetarMapsESP32S3/main/boot.py" },
-    { "name": "netreq.py", "url": "https://raw.githubusercontent.com/doorcountydrone/MarksMetarMapsESP32S3/main/netreq.py" }
+    { "name": "netreq.py", "url": "https://raw.githubusercontent.com/doorcountydrone/MarksMetarMapsESP32S3/main/netreq.py" },
+    { "name": "catalog.json", "url": "https://raw.githubusercontent.com/doorcountydrone/MarksMetarMapsESP32S3/main/catalog.json" }
   ]
 }

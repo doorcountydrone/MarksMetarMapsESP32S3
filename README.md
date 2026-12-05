@@ -14,7 +14,7 @@ Device OTA reads `version.json` from raw GitHub first, then GitHub Pages as fall
 
 ## Version
 
-Current: **1.1.62**
+Current: **1.1.63**
 
 Includes dual Wi‑Fi fallback, past/future forecast toggle, auto timezone/DST, and AP bring-up fix for ESP32-S3. Map LED identify (POST /identify).
 

@@ -76,6 +76,7 @@ except ImportError:
 # ===== CONFIGURATION =====
 CONFIG_FILE = 'wifi_config.json'
 AIRPORT_FILE = 'airports4.txt'  # Your airport file name
+CATALOG_FILE = "catalog.json"  # US METAR station catalog (search/add later)
 FORCE_AP_BUTTON_PIN = 2  # XIAO S3 silk D1
 
 # Display configuration - WILL BE OVERRIDDEN BY CONFIG FILE BELOW
@@ -102,7 +103,7 @@ CYCLE_DELAY = 10  # Seconds between full airport list cycles; loaded from config
 # ===== FIRMWARE VERSION (for OTA update check) =====
 # XIAO ESP32S3 firmware. Device reports this string; MarksMetarMapsESP32S3 version.json must be higher to offer OTA.
 # After you flash new code, this should match what you published (or stay lower until user updates).
-FIRMWARE_VERSION = "1.1.62"
+FIRMWARE_VERSION = "1.1.63"
 
 # ===== OTA / PLAY BUTTON (GPIO) =====
 # Same pin as force-AP at boot: long hold (3s) during startup = setup AP mode.
@@ -4519,6 +4520,40 @@ try:
                         _http_send_html(conn, _get_update_page_html())
                     except Exception as _pg_e:
                         print("GET /page/update:", _pg_e)
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    return
+                if first.startswith("GET ") and "/catalog" in first:
+                    try:
+                        touch_config_pause()
+                        if CATALOG_FILE not in os.listdir():
+                            _miss = b'{"ok":false,"message":"catalog.json missing","airports":[]}'
+                            conn.send(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\n"
+                            )
+                            conn.send(("Content-Length: %d\r\n\r\n" % len(_miss)).encode("ascii"))
+                            conn.sendall(_miss)
+                        else:
+                            _sz = os.stat(CATALOG_FILE)[6]
+                            conn.send(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\n"
+                            )
+                            conn.send(("Content-Length: %d\r\n\r\n" % int(_sz)).encode("ascii"))
+                            # Stream — do not load the whole catalog into RAM.
+                            with open(CATALOG_FILE, "rb") as _cf:
+                                while True:
+                                    _chunk = _cf.read(512)
+                                    if not _chunk:
+                                        break
+                                    conn.sendall(_chunk)
+                    except Exception as _cat_e:
+                        print("GET /catalog:", _cat_e)
+                        try:
+                            conn.send(b"HTTP/1.1 500\r\nConnection: close\r\n\r\n")
+                        except Exception:
+                            pass
                     try:
                         conn.close()
                     except Exception:
