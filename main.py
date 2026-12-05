@@ -102,7 +102,7 @@ CYCLE_DELAY = 10  # Seconds between full airport list cycles; loaded from config
 # ===== FIRMWARE VERSION (for OTA update check) =====
 # XIAO ESP32S3 firmware. Device reports this string; MarksMetarMapsESP32S3 version.json must be higher to offer OTA.
 # After you flash new code, this should match what you published (or stay lower until user updates).
-FIRMWARE_VERSION = "1.1.60"
+FIRMWARE_VERSION = "1.1.61"
 
 # ===== OTA / PLAY BUTTON (GPIO) =====
 # Same pin as force-AP at boot: long hold (3s) during startup = setup AP mode.
@@ -266,6 +266,9 @@ WX_TAGS = ["BR", "-RA", "RA", "+RA", "-SN", "SN", "+SN", "SHSN", "LTG", "DSNT", 
 # While showing airport N, also briefly flash nearby LEDs that have rain/snow/storm/lightning
 # (LED-index neighbors, not true lat/lon). Set NEIGHBOR_WX_FLASH = False to disable / revert behavior.
 NEIGHBOR_WX_FLASH = True
+FETCH_PAST_FUTURE = True
+TIMEZONE_AUTO = True
+TIMEZONE_OFFSET_HOURS = -5.0
 NEIGHBOR_WX_RADIUS = 5   # grow cluster at most this many indexes left/right of present
 NEIGHBOR_WX_MAX = 12     # cap LEDs in one cluster flash
 NEIGHBOR_WX_COOLDOWN_S = 45  # after a cluster flash, skip until cool (avoids one-by-one walk)
@@ -548,6 +551,18 @@ try:
         config = json.load(f)
         WIFI_SSID = str(config.get('ssid', '') or '').strip()
         WIFI_PASSWORD = str(config.get('password', '') or '')
+        WIFI_SSID2 = str(config.get('ssid2', '') or '').strip()
+        WIFI_PASSWORD2 = str(config.get('password2', '') or '')
+        # Ensure fallback keys exist in wifi_config.json so they show up in editors / GET /config.
+        if "ssid2" not in config or "password2" not in config:
+            try:
+                config["ssid2"] = WIFI_SSID2
+                config["password2"] = WIFI_PASSWORD2
+                with open(CONFIG_FILE, "w") as _wf:
+                    json.dump(config, _wf)
+                print("Added ssid2/password2 keys to wifi_config.json")
+            except Exception as _we:
+                print("Could not migrate ssid2 keys:", _we)
         DISPLAY_TYPE = config.get('display_type', 'LED_MATRIX')
         LED_MATRIX_BRIGHTNESS = config.get('led_matrix_brightness', 0.01)
         try:
@@ -574,6 +589,7 @@ try:
         _mo = config.get('matrix_only', False)
         MATRIX_ONLY = _mo.lower() in ('true', '1', 'yes') if isinstance(_mo, str) else bool(_mo)
         NEIGHBOR_WX_FLASH = _as_bool(config.get("neighbor_wx_flash", True), default=True)
+        FETCH_PAST_FUTURE = _as_bool(config.get("fetch_past_future", True), default=True)
         SCROLL_MATRIX_CATEGORY = _as_bool(config.get("matrix_scroll_category", True), default=True)
         try:
             SCROLL_SPEED = max(0.03, min(0.2, float(config.get('scroll_speed', 0.08))))
@@ -603,10 +619,13 @@ try:
         except (TypeError, ValueError):
             HISTORY_REPLAY_LOOPS = 1
         print(f"Loaded WiFi configuration for: {WIFI_SSID}")
+        if WIFI_SSID2:
+            print(f"Fallback WiFi network: {WIFI_SSID2}")
         print(f"Display Type: {DISPLAY_TYPE}")
         print(f"LED Matrix Brightness: {LED_MATRIX_BRIGHTNESS}")
         print(f"Matrix only (no strip weather): {MATRIX_ONLY}")
         print(f"Neighbor WX flash (nearby rain/storm LEDs): {NEIGHBOR_WX_FLASH}")
+        print(f"Auto-fetch past/future packs: {FETCH_PAST_FUTURE}")
         print(f"Matrix scroll category line: {SCROLL_MATRIX_CATEGORY}")
         off_codes = [c for c, v in WEATHER_ENABLED.items() if not v]
         if off_codes:
@@ -640,10 +659,15 @@ try:
             WEEKEND_ON_MINUTE = max(0, min(59, int(config.get("weekend_on_minute", 0))))
         except (TypeError, ValueError):
             WEEKEND_ON_MINUTE = 0
+        TIMEZONE_AUTO = _as_bool(config.get("timezone_auto", True), default=True)
         try:
-            TIMEZONE_OFFSET_HOURS = max(-12, min(14, int(config.get("timezone_offset_hours", -5))))
+            TIMEZONE_OFFSET_HOURS = max(-12, min(14, float(config.get("timezone_offset_hours", -5))))
         except (TypeError, ValueError):
-            TIMEZONE_OFFSET_HOURS = -5
+            TIMEZONE_OFFSET_HOURS = -5.0
+        if TIMEZONE_AUTO:
+            print("Timezone: AUTO (IP location + DST); last offset hours:", TIMEZONE_OFFSET_HOURS)
+        else:
+            print("Timezone: manual UTC%+g" % TIMEZONE_OFFSET_HOURS)
         # num_leds = airport strip slots (only 0..num_leds-1 may show METAR colors).
         # physical_led_count = total WS2812 on led_pin. NeoPixel buffer = max(active, physical).
         # If physical is OMITTED: default to max(num_leds, 256) so 8×32-style panels still get
@@ -713,6 +737,11 @@ try:
         gc.collect()
 except Exception as e:
     print(f"Error loading configuration: {e}")
+    WIFI_SSID = ""
+    WIFI_PASSWORD = ""
+    WIFI_SSID2 = ""
+    WIFI_PASSWORD2 = ""
+    FETCH_PAST_FUTURE = True
     STRIP_ACTIVE_LEDS = NUM_LEDS
     WEATHER_ENABLED = {code: True for code in WX_TAGS}
     SLEEP_ENABLED = False
@@ -721,7 +750,8 @@ except Exception as e:
     WAKE_AT_HOUR = 6
     WAKE_AT_MIN = 0
     SLEEP_MATRIX = SLEEP_LEDS = SLEEP_OLED = True
-    TIMEZONE_OFFSET_HOURS = -5
+    TIMEZONE_OFFSET_HOURS = -5.0
+    TIMEZONE_AUTO = True
     WEEKEND_MODE_ENABLED = False
     WEEKEND_OFF_WEEKDAY = 4
     WEEKEND_OFF_HOUR = 18
@@ -1340,7 +1370,22 @@ def _wifi_stay_awake(iface):
             pass
 
 
+ACTIVE_WIFI_SSID = ""
+
+
+def _wifi_networks():
+    """Ordered STA credentials: primary, then optional fallback (ssid2/password2)."""
+    nets = []
+    if WIFI_SSID and WIFI_PASSWORD is not None and str(WIFI_PASSWORD) != "":
+        nets.append((WIFI_SSID, WIFI_PASSWORD))
+    if WIFI_SSID2 and WIFI_PASSWORD2 is not None and str(WIFI_PASSWORD2) != "":
+        if WIFI_SSID2 != WIFI_SSID:
+            nets.append((WIFI_SSID2, WIFI_PASSWORD2))
+    return nets
+
+
 def connect_to_wifi(WIFI_SSID, WIFI_PASSWORD):
+    global ACTIVE_WIFI_SSID
     for i in range(NUM_LEDS):
         led[i] = (4, 4, 4)
     led.write()
@@ -1358,30 +1403,27 @@ def connect_to_wifi(WIFI_SSID, WIFI_PASSWORD):
         if not WIFI_SSID or (WIFI_PASSWORD is None or (isinstance(WIFI_PASSWORD, str) and not WIFI_PASSWORD)):
             print("Missing SSID or password in config")
             return False
-        # Great Lakes-style radio reset + retries (helps some hotspots)
+        # One radio reset + 15 seconds of STA wait. More rounds rarely help; fall through to next SSID / setup AP.
+        WIFI_CONNECT_TRIES = 15
         connected = False
-        for attempt in range(3):
+        try:
             try:
-                try:
-                    wlan.active(False)
-                except Exception:
-                    pass
-                time.sleep_ms(300)
-                wlan.active(True)
-                time.sleep(1)
-                if not wlan.isconnected():
-                    wlan.connect(WIFI_SSID, WIFI_PASSWORD)
-                    for retries in range(1, 21):
-                        if wlan.isconnected():
-                            break
-                        print(f"Connection attempt {retries}/20...")
-                        time.sleep(1)
-                if wlan.isconnected():
-                    connected = True
-                    break
-            except OSError as e:
-                print("WiFi retry", attempt + 1, e)
-                time.sleep_ms(500)
+                wlan.active(False)
+            except Exception:
+                pass
+            time.sleep_ms(300)
+            wlan.active(True)
+            time.sleep(1)
+            if not wlan.isconnected():
+                wlan.connect(WIFI_SSID, WIFI_PASSWORD)
+                for retries in range(1, WIFI_CONNECT_TRIES + 1):
+                    if wlan.isconnected():
+                        break
+                    print(f"Connection attempt {retries}/{WIFI_CONNECT_TRIES}...")
+                    time.sleep(1)
+            connected = wlan.isconnected()
+        except OSError as e:
+            print("WiFi connect error:", e)
         if connected:
             _wifi_stay_awake(wlan)
             try:
@@ -1483,18 +1525,34 @@ def connect_to_wifi(WIFI_SSID, WIFI_PASSWORD):
                 logical_colors[i] = (0, 0, 0)
                 led[i] = (0, 0, 0)
             led.write()
+            ACTIVE_WIFI_SSID = WIFI_SSID
             return True
         else:
-            print("Unable to connect to Wi-Fi")
+            print("Unable to connect to Wi-Fi:", WIFI_SSID)
             for i in range(NUM_LEDS):
                 logical_colors[i] = (7, 0, 0)
                 led[i] = (7, 0, 0)
             led.write()
-            time.sleep(2)
+            time.sleep(1)
             return False
     except Exception as e:
         print("Error connecting to Wi-Fi:", e)
         return False
+
+
+def connect_to_wifi_networks():
+    """Try primary SSID, then optional ssid2. Returns True if any join succeeds."""
+    nets = _wifi_networks()
+    if not nets:
+        print("Missing SSID or password in config")
+        return False
+    if len(nets) > 1:
+        print("WiFi networks to try: %s" % ", ".join(n[0] for n in nets))
+    for ssid, password in nets:
+        if connect_to_wifi(ssid, password):
+            return True
+        print("Trying next saved network..." if len(nets) > 1 else "No more saved networks.")
+    return False
 
 # NTP servers to try in order (aviation-friendly, reliable; fallback if one fails)
 NTP_SERVERS = ("time.google.com", "pool.ntp.org", "time.nist.gov")
@@ -1536,8 +1594,117 @@ def local_time():
     """Return local civil time tuple (year, month, day, hour, min, sec, ...) using TIMEZONE_OFFSET_HOURS (UTC + offset).
 
     Use gmtime so behavior does not depend on MicroPython localtime() TZ (Pico is often UTC-only).
+    Offset may be fractional (e.g. -3.5); NTP provides UTC, offset adds civil local (incl. DST when auto).
     """
-    return time.gmtime(time.time() + TIMEZONE_OFFSET_HOURS * 3600)
+    return time.gmtime(time.time() + int(float(TIMEZONE_OFFSET_HOURS) * 3600))
+
+
+# How often to re-query IP timezone (picks up DST spring/fall without reboot).
+TIMEZONE_AUTO_REFRESH_S = 12 * 3600
+_timezone_auto_last = 0
+_timezone_auto_name = ""
+
+
+def _tz_re():
+    try:
+        import ure as _re
+        return _re
+    except ImportError:
+        import re as _re
+        return _re
+
+
+def _parse_offset_hours_from_tz_json(text):
+    """Parse hours from ip-api (offset seconds) or worldtimeapi (utc_offset ±HH:MM)."""
+    re = _tz_re()
+    # ip-api.com: "offset":-18000
+    m = re.search(r'"offset"\s*:\s*(-?\d+)', text)
+    if m:
+        return float(int(m.group(1))) / 3600.0
+    # worldtimeapi: "utc_offset":"-05:00"
+    m = re.search(r'"utc_offset"\s*:\s*"([+-])(\d{2}):(\d{2})"', text)
+    if m:
+        sign = -1 if m.group(1) == "-" else 1
+        return sign * (int(m.group(2)) + int(m.group(3)) / 60.0)
+    raise ValueError("no offset in timezone JSON")
+
+
+def _timezone_name_from_json(text):
+    re = _tz_re()
+    m = re.search(r'"timezone"\s*:\s*"([^"]+)"', text)
+    if m:
+        return m.group(1)
+    m = re.search(r'"abbreviation"\s*:\s*"([^"]+)"', text)
+    return m.group(1) if m else ""
+
+
+def _persist_timezone_offset(hours):
+    """Write timezone_offset_hours into wifi_config.json (keep other keys)."""
+    try:
+        cfg = {}
+        try:
+            with open(CONFIG_FILE, "r") as f:
+                cfg = json.load(f)
+        except Exception:
+            pass
+        cfg["timezone_offset_hours"] = hours
+        cfg["timezone_auto"] = bool(TIMEZONE_AUTO)
+        with open(CONFIG_FILE, "w") as f:
+            json.dump(cfg, f)
+    except Exception as e:
+        print("Persist timezone offset failed:", e)
+
+
+def refresh_timezone_from_location(force=False):
+    """Set TIMEZONE_OFFSET_HOURS from IP geolocation (includes current DST). Needs Wi‑Fi.
+
+    NTP only sets UTC. Civil local = UTC + this offset. Re-query periodically so DST changes apply.
+    """
+    global TIMEZONE_OFFSET_HOURS, _timezone_auto_last, _timezone_auto_name
+    if not TIMEZONE_AUTO:
+        return False
+    now = int(time.time())
+    if (not force) and _timezone_auto_last and (now - _timezone_auto_last) < TIMEZONE_AUTO_REFRESH_S:
+        return False
+    urls = (
+        "http://ip-api.com/json/?fields=status,offset,timezone",
+        "http://worldtimeapi.org/api/ip",
+    )
+    last_err = None
+    for url in urls:
+        try:
+            if netreq is not None:
+                body = netreq.get_text(url, timeout=10)
+            else:
+                import urequests
+                r = urequests.get(url)
+                body = r.text
+                r.close()
+            hours = max(-12.0, min(14.0, _parse_offset_hours_from_tz_json(body)))
+            name = _timezone_name_from_json(body)
+            TIMEZONE_OFFSET_HOURS = hours
+            _timezone_auto_last = now
+            _timezone_auto_name = name
+            _persist_timezone_offset(hours)
+            print(
+                "Timezone auto: %s UTC%+.2f (DST via location lookup)"
+                % (name or "?", hours)
+            )
+            return True
+        except Exception as e:
+            last_err = e
+            print("Timezone lookup failed:", url, e)
+    if last_err is not None:
+        print("Timezone auto: keeping UTC%+.2f" % float(TIMEZONE_OFFSET_HOURS))
+    return False
+
+
+def maybe_refresh_timezone():
+    """Periodic refresh so spring/fall DST flips without a reboot."""
+    try:
+        refresh_timezone_from_location(force=False)
+    except Exception as e:
+        print("maybe_refresh_timezone:", e)
 
 
 def _in_daily_sleep_clock(hour, minute):
@@ -1763,20 +1930,33 @@ def sleep_applies_to_displays_now():
 
 
 def ensure_wifi_connected():
-    """If STA is disconnected, try to reconnect. Call periodically from main loop."""
+    """If STA is disconnected, try saved networks (last-good first). Call from main loop."""
+    global ACTIVE_WIFI_SSID
     wlan = network.WLAN(network.STA_IF)
     if wlan.isconnected():
         return True
     print("WiFi disconnected - attempting reconnect...")
     try:
-        if not WIFI_SSID or (WIFI_PASSWORD is None or (isinstance(WIFI_PASSWORD, str) and not WIFI_PASSWORD)):
+        nets = _wifi_networks()
+        if not nets:
             return False
-        wlan.connect(WIFI_SSID, WIFI_PASSWORD)
-        for _ in range(20):
-            time.sleep(1)
-            if wlan.isconnected():
-                print("WiFi reconnected:", wlan.ifconfig()[0])
-                return True
+        # Prefer the network that worked last boot / reconnect.
+        ordered = list(nets)
+        if ACTIVE_WIFI_SSID:
+            ordered.sort(key=lambda n: 0 if n[0] == ACTIVE_WIFI_SSID else 1)
+        for ssid, password in ordered:
+            try:
+                wlan.active(True)
+            except Exception:
+                pass
+            print("Reconnect try:", ssid)
+            wlan.connect(ssid, password)
+            for _ in range(15):
+                time.sleep(1)
+                if wlan.isconnected():
+                    ACTIVE_WIFI_SSID = ssid
+                    print("WiFi reconnected:", wlan.ifconfig()[0], "on", ssid)
+                    return True
         print("WiFi reconnect failed (timeout)")
         return False
     except Exception as e:
@@ -2712,16 +2892,21 @@ airports = read_airports(AIRPORT_FILE)
 print(f"Airports: {len(airports)}")
 gc.collect()
 
-if not connect_to_wifi(WIFI_SSID, WIFI_PASSWORD):
+if not connect_to_wifi_networks():
     print("WiFi connection failed. Starting setup mode...")
     import wifi_manager
     wifi_manager.start(force_ap=False)
 
 _ntp_startup_ok = sync_ntp_once()
+# After NTP (UTC), resolve civil offset from IP location so DST is correct without -5/-6 toggles.
+try:
+    refresh_timezone_from_location(force=True)
+except Exception as _tz_e:
+    print("Startup timezone auto:", _tz_e)
 try:
     lt = local_time()
     print(
-        "Startup local time (ntp_ok=%s): %04d-%02d-%02d %02d:%02d:%02d | timezone_offset_hours=%d | unix_utc=%d"
+        "Startup local time (ntp_ok=%s): %04d-%02d-%02d %02d:%02d:%02d | timezone=%s UTC%+.2f | unix_utc=%d"
         % (
             _ntp_startup_ok,
             lt[0],
@@ -2730,7 +2915,8 @@ try:
             lt[3],
             lt[4],
             lt[5],
-            TIMEZONE_OFFSET_HOURS,
+            _timezone_auto_name or ("manual" if not TIMEZONE_AUTO else "?"),
+            float(TIMEZONE_OFFSET_HOURS),
             int(time.time()),
         )
     )
@@ -3121,6 +3307,8 @@ try:
         except (TypeError, ValueError):
             _lmp = 1
         out = {
+            "ssid": str(cfg.get("ssid") or ""),
+            "ssid2": str(cfg.get("ssid2") or ""),
             "display_type": cfg.get("display_type", "LED_MATRIX"),
             "led_matrix_brightness": float(cfg.get("led_matrix_brightness", 0.1)),
             "led_matrix_pin": _lmp,
@@ -3130,6 +3318,7 @@ try:
             "batch_size": int(cfg.get("batch_size", 3)),
             "matrix_only": bool(cfg.get("matrix_only", False)),
             "neighbor_wx_flash": _as_bool(cfg.get("neighbor_wx_flash", True), default=True),
+            "fetch_past_future": _as_bool(cfg.get("fetch_past_future", True), default=True),
             "matrix_scroll_category": _as_bool(cfg.get("matrix_scroll_category", True), default=True),
             "scroll_speed": float(cfg.get("scroll_speed", 0.08)),
             "matrix_wiring": str(cfg.get("matrix_wiring", "SNAKE_COLUMN")),
@@ -3146,7 +3335,8 @@ try:
             "sleep_matrix": bool(cfg.get("sleep_matrix", True)),
             "sleep_leds": bool(cfg.get("sleep_leds", True)),
             "sleep_oled": bool(cfg.get("sleep_oled", True)),
-            "timezone_offset_hours": int(cfg.get("timezone_offset_hours", 0)),
+            "timezone_offset_hours": float(cfg.get("timezone_offset_hours", 0)),
+            "timezone_auto": _as_bool(cfg.get("timezone_auto", True), default=True),
             "weekend_mode_enabled": bool(cfg.get("weekend_mode_enabled", False)),
             "weekend_off_weekday": int(cfg.get("weekend_off_weekday", 4)),
             "weekend_off_hour": int(cfg.get("weekend_off_hour", 18)),
@@ -3163,7 +3353,7 @@ try:
 
     def _http_apply_post_update_config(updates):
         """Merge JSON updates into wifi_config.json (same rules as wifi_manager POST /update-config)."""
-        global NEIGHBOR_WX_FLASH
+        global NEIGHBOR_WX_FLASH, FETCH_PAST_FUTURE, TIMEZONE_AUTO, TIMEZONE_OFFSET_HOURS
         cfg = {}
         try:
             with open(CONFIG_FILE, "r") as f:
@@ -3172,6 +3362,14 @@ try:
             pass
         if "display_type" in updates:
             cfg["display_type"] = str(updates["display_type"])
+        if "ssid" in updates and updates["ssid"] is not None:
+            cfg["ssid"] = str(updates["ssid"]).strip()
+        if "password" in updates and updates["password"] is not None:
+            cfg["password"] = str(updates["password"])
+        if "ssid2" in updates and updates["ssid2"] is not None:
+            cfg["ssid2"] = str(updates["ssid2"]).strip()
+        if "password2" in updates and updates["password2"] is not None:
+            cfg["password2"] = str(updates["password2"])
         if "led_matrix_brightness" in updates:
             cfg["led_matrix_brightness"] = float(updates["led_matrix_brightness"])
         if "led_matrix_pin" in updates:
@@ -3208,6 +3406,11 @@ try:
             nwf = updates["neighbor_wx_flash"]
             cfg["neighbor_wx_flash"] = (
                 nwf.lower() in ("true", "1", "yes", "on") if isinstance(nwf, str) else bool(nwf)
+            )
+        if "fetch_past_future" in updates:
+            fpf = updates["fetch_past_future"]
+            cfg["fetch_past_future"] = (
+                fpf.lower() in ("true", "1", "yes", "on") if isinstance(fpf, str) else bool(fpf)
             )
         if "matrix_scroll_category" in updates:
             msc = updates["matrix_scroll_category"]
@@ -3251,9 +3454,14 @@ try:
             cfg["sleep_oled"] = bool(updates["sleep_oled"])
         if "timezone_offset_hours" in updates:
             try:
-                cfg["timezone_offset_hours"] = max(-12, min(14, int(updates["timezone_offset_hours"])))
+                cfg["timezone_offset_hours"] = max(-12, min(14, float(updates["timezone_offset_hours"])))
             except (TypeError, ValueError):
                 pass
+        if "timezone_auto" in updates:
+            ta = updates["timezone_auto"]
+            cfg["timezone_auto"] = (
+                ta.lower() in ("true", "1", "yes", "on") if isinstance(ta, str) else bool(ta)
+            )
         if "weekend_mode_enabled" in updates:
             cfg["weekend_mode_enabled"] = bool(updates["weekend_mode_enabled"])
         if "weekend_off_weekday" in updates:
@@ -3296,10 +3504,25 @@ try:
         with open(CONFIG_FILE, "w") as f:
             json.dump(cfg, f)
         print("LAN :8080 POST /update-config saved to", CONFIG_FILE)
-        # Apply neighbor flash live (no reboot required)
+        # Apply neighbor flash / past-future auto-fetch live (no reboot required)
         if "neighbor_wx_flash" in updates:
             NEIGHBOR_WX_FLASH = bool(cfg.get("neighbor_wx_flash", True))
             print("Neighbor WX flash now:", NEIGHBOR_WX_FLASH)
+        if "fetch_past_future" in updates:
+            FETCH_PAST_FUTURE = bool(cfg.get("fetch_past_future", True))
+            print("Auto-fetch past/future now:", FETCH_PAST_FUTURE)
+        if "timezone_auto" in updates or "timezone_offset_hours" in updates:
+            TIMEZONE_AUTO = _as_bool(cfg.get("timezone_auto", True), default=True)
+            try:
+                TIMEZONE_OFFSET_HOURS = max(-12, min(14, float(cfg.get("timezone_offset_hours", TIMEZONE_OFFSET_HOURS))))
+            except (TypeError, ValueError):
+                pass
+            print("Timezone now: auto=%s offset=%+.2f" % (TIMEZONE_AUTO, float(TIMEZONE_OFFSET_HOURS)))
+            if TIMEZONE_AUTO:
+                try:
+                    refresh_timezone_from_location(force=True)
+                except Exception as _tz_live:
+                    print("Timezone live refresh:", _tz_live)
 
     def _http_send_json_response(conn, success, message):
         body = json.dumps({"success": success, "message": message})
@@ -3345,6 +3568,8 @@ try:
     def maybe_queue_hourly_history_refresh():
         """Queue a background 24h history re-fetch when HISTORY_REFRESH_INTERVAL_S has elapsed."""
         global _history_auto_anchor, _history_busy
+        if not FETCH_PAST_FUTURE:
+            return
         if fc_hist is None or HISTORY_REFRESH_INTERVAL_S <= 0 or _history_busy:
             return
         if fc_hist.refresh_pending() or fc_hist.play_pending():
@@ -3361,6 +3586,8 @@ try:
     def maybe_queue_hourly_forecast_refresh():
         """Queue a background TAF forecast re-fetch on FORECAST_REFRESH_INTERVAL_S."""
         global _forecast_auto_anchor, _history_busy
+        if not FETCH_PAST_FUTURE:
+            return
         if fc_fcst is None or FORECAST_REFRESH_INTERVAL_S <= 0 or _history_busy:
             return
         if fc_fcst.refresh_pending() or fc_fcst.play_pending():
@@ -4216,6 +4443,7 @@ try:
                             matrix_scroll_category, scroll_speed, matrix_wiring, scroll_pause_before,
                             cycle_delay, num_leds, led_pin, sleep_schedule,
                         ) = parsed
+                        ssid2, password2 = _wm.parse_alt_wifi_from_request(req)
                         _plc = _wm.optional_physical_led_count_from_request(req)
                         ok = False
                         if ssid and password:
@@ -4224,7 +4452,7 @@ try:
                                 min_brightness, max_brightness, batch_size, weather_enabled, matrix_only,
                                 matrix_scroll_category, scroll_speed, matrix_wiring, scroll_pause_before,
                                 cycle_delay, num_leds=num_leds, led_pin=led_pin, physical_led_count=_plc,
-                                sleep_schedule=sleep_schedule,
+                                sleep_schedule=sleep_schedule, ssid2=ssid2, password2=password2,
                             )
                         else:
                             ok = _wm.update_display_config_only(
@@ -4232,7 +4460,7 @@ try:
                                 max_brightness, batch_size, matrix_only, matrix_scroll_category,
                                 scroll_speed, matrix_wiring, scroll_pause_before, cycle_delay,
                                 num_leds=num_leds, led_pin=led_pin, physical_led_count=_plc,
-                                sleep_schedule=sleep_schedule,
+                                sleep_schedule=sleep_schedule, ssid2=ssid2, password2=password2,
                             )
                         if ok:
                             _http_send_html(
@@ -4480,8 +4708,11 @@ try:
 
     # Download+pack 24h history/forecast after METAR passes — but do not block sleep.
     # If startup hit the sleep window, only queue; main loop runs the fetch after wake.
+    # Skipped entirely when fetch_past_future is false (app Setup toggle); manual Weather refresh still works.
     _defer_hist_fcst = bool(startup_sleep_hit) or sleep_applies_to_displays_now()
-    if fc_hist is not None:
+    if not FETCH_PAST_FUTURE:
+        print("fc_history/fc_forecast: auto-fetch disabled (fetch_past_future=false)")
+    if FETCH_PAST_FUTURE and fc_hist is not None:
         fc_hist.request_refresh()
         print(
             "fc_history: startup 24h pack queued; auto-refresh every %ds%s"
@@ -4495,7 +4726,7 @@ try:
                 service_history_pending()
             except Exception as _ih_e:
                 print("fc_history initial pack:", _ih_e)
-    if fc_fcst is not None:
+    if FETCH_PAST_FUTURE and fc_fcst is not None:
         fc_fcst.request_refresh()
         print(
             "fc_forecast: startup TAF pack queued; auto-refresh every %ds%s"
@@ -4545,6 +4776,7 @@ try:
 
     while True:
         maybe_sync_ntp()
+        maybe_refresh_timezone()
         ensure_wifi_connected()
         t_diag = local_time()
         in_sleep = sleep_applies_to_displays_now()
