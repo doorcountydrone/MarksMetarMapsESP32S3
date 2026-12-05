@@ -102,7 +102,7 @@ CYCLE_DELAY = 10  # Seconds between full airport list cycles; loaded from config
 # ===== FIRMWARE VERSION (for OTA update check) =====
 # XIAO ESP32S3 firmware. Device reports this string; MarksMetarMapsESP32S3 version.json must be higher to offer OTA.
 # After you flash new code, this should match what you published (or stay lower until user updates).
-FIRMWARE_VERSION = "1.1.61"
+FIRMWARE_VERSION = "1.1.62"
 
 # ===== OTA / PLAY BUTTON (GPIO) =====
 # Same pin as force-AP at boot: long hold (3s) during startup = setup AP mode.
@@ -198,6 +198,77 @@ def set_config_pause(seconds=None, clear=False):
 def touch_config_pause(seconds=None):
     """Renew config pause (used when app/HTML hits config endpoints)."""
     return set_config_pause(seconds=seconds, clear=False)
+
+
+# Map / app LED identify: light one strip index so wiring order can be checked.
+_identify_led = None
+_identify_until = 0
+
+
+def paint_identify(led_i):
+    """Blank active strip LEDs and blink the target (amber)."""
+    global led
+    if led is None:
+        return
+    try:
+        n = int(STRIP_ACTIVE_LEDS) if STRIP_ACTIVE_LEDS else int(NUM_LEDS)
+    except Exception:
+        n = int(NUM_LEDS)
+    if n > NUM_LEDS:
+        n = NUM_LEDS
+    for i in range(n):
+        led[i] = (0, 0, 0)
+    if 0 <= int(led_i) < n:
+        on = (time.ticks_ms() // 350) % 2 == 0
+        led[int(led_i)] = (255, 200, 40) if on else (50, 35, 0)
+    try:
+        led.write()
+    except Exception:
+        pass
+
+
+def start_identify(led_i, ms=6000):
+    """Identify strip index (0-based). Pauses weather briefly so the blink stays visible."""
+    global _identify_led, _identify_until
+    try:
+        led_i = int(led_i)
+    except Exception:
+        return 0
+    try:
+        hold = int(ms)
+    except Exception:
+        hold = 6000
+    if hold < 500:
+        hold = 500
+    if hold > 15000:
+        hold = 15000
+    _identify_led = led_i
+    _identify_until = time.ticks_add(time.ticks_ms(), hold)
+    # Keep METAR loop off while blinking; also keeps :8080 responsive.
+    set_config_pause(seconds=max(8, (hold // 1000) + 2))
+    paint_identify(led_i)
+    print("Identify LED index %d for %d ms" % (led_i, hold))
+    return hold
+
+
+def clear_identify():
+    global _identify_led, _identify_until
+    _identify_led = None
+    _identify_until = 0
+
+
+def service_identify():
+    """Re-paint blink while active; clear when timer expires."""
+    global _identify_led, _identify_until
+    if _identify_led is None:
+        return
+    now = time.ticks_ms()
+    if time.ticks_diff(_identify_until, now) <= 0:
+        clear_identify()
+        return
+    paint_identify(_identify_led)
+
+
 # 24h history/forecast: set True while fetch/play runs (avoids re-entrant HTTP/GPIO triggers)
 _history_busy = False
 _history_trigger_prev = 0  # idle level for active-high PIR (SR602)
@@ -3784,6 +3855,10 @@ try:
         global _ota_btn_down_ms, _ota_btn_pending_hold_ms, _ota_btn_ignore_until_ms, _ota_btn_hold_hint
         global _history_trigger_prev, _history_trigger_ignore_until_ms, _history_busy, _play_banner_label
         """OTA button + port 8080 + history trigger/pending."""
+        try:
+            service_identify()
+        except Exception:
+            pass
         # PIR / extra trigger: edge -> play PAST 24h (not FUTURE; use hold button for that)
         if (
             allow_button_actions
@@ -3998,6 +4073,75 @@ try:
                         conn.sendall(_cp_b)
                     except Exception as _cp_ex:
                         print("OTA /config-pause error:", _cp_ex)
+                        try:
+                            conn.send(b"HTTP/1.1 500\r\nConnection: close\r\n\r\n")
+                        except Exception:
+                            pass
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    return
+                if "/identify" in first and (
+                    first.startswith("GET ") or first.startswith("POST ")
+                ):
+                    try:
+                        led_q = None
+                        ms_q = 6000
+                        clear = False
+                        if first.startswith("POST "):
+                            bs = req.find("\r\n\r\n") + 4
+                            body_raw = req[bs:].strip() if bs >= 4 else ""
+                            if body_raw:
+                                try:
+                                    body = json.loads(body_raw)
+                                    if isinstance(body, dict):
+                                        if body.get("clear") in (True, 1, "1", "true", "True", "yes"):
+                                            clear = True
+                                        if "led" in body:
+                                            led_q = body.get("led")
+                                        if "ms" in body:
+                                            ms_q = body.get("ms")
+                                except Exception:
+                                    pass
+                        else:
+                            try:
+                                path = first.split(" ")[1] if " " in first else ""
+                                q = path.split("?", 1)[1] if "?" in path else ""
+                                for part in q.split("&"):
+                                    if part.startswith("led="):
+                                        led_q = part.split("=", 1)[1]
+                                    elif part.startswith("ms="):
+                                        ms_q = part.split("=", 1)[1]
+                                    elif part.startswith("clear=") and part.split("=", 1)[1] in (
+                                        "1",
+                                        "true",
+                                        "yes",
+                                    ):
+                                        clear = True
+                            except Exception:
+                                pass
+                        if clear or led_q is None:
+                            clear_identify()
+                            _id_body = json.dumps({"ok": True, "identifying": False})
+                        else:
+                            hold = start_identify(led_q, ms_q)
+                            _id_body = json.dumps(
+                                {
+                                    "ok": True,
+                                    "identifying": True,
+                                    "led": int(led_q),
+                                    "ms": int(hold),
+                                }
+                            )
+                        _id_b = _id_body.encode("utf-8")
+                        conn.send(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\n"
+                        )
+                        conn.send(("Content-Length: %d\r\n\r\n" % len(_id_b)).encode("ascii"))
+                        conn.sendall(_id_b)
+                    except Exception as _id_ex:
+                        print("OTA /identify error:", _id_ex)
                         try:
                             conn.send(b"HTTP/1.1 500\r\nConnection: close\r\n\r\n")
                         except Exception:
