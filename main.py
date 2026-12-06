@@ -103,7 +103,7 @@ CYCLE_DELAY = 10  # Seconds between full airport list cycles; loaded from config
 # ===== FIRMWARE VERSION (for OTA update check) =====
 # XIAO ESP32S3 firmware. Device reports this string; MarksMetarMapsESP32S3 version.json must be higher to offer OTA.
 # After you flash new code, this should match what you published (or stay lower until user updates).
-FIRMWARE_VERSION = "1.1.66"
+FIRMWARE_VERSION = "1.1.67"
 # Reported in /status and HTML/app so Pico vs ESP32-S3 is clear.
 BOARD_ID = "esp32s3"
 
@@ -3441,9 +3441,9 @@ try:
             "update_available": bool(update_available),
             "update_check_ok": bool(update_check_ok),
             "latest_version": (
-                str(update_info.get("version") or remote_version or "")
-                if (update_available and isinstance(update_info, dict)) or remote_version
-                else ""
+                str(update_info.get("version") or "")
+                if isinstance(update_info, dict)
+                else str(remote_version or "")
             ),
         }
         return json.dumps(out)
