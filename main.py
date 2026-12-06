@@ -103,7 +103,9 @@ CYCLE_DELAY = 10  # Seconds between full airport list cycles; loaded from config
 # ===== FIRMWARE VERSION (for OTA update check) =====
 # XIAO ESP32S3 firmware. Device reports this string; MarksMetarMapsESP32S3 version.json must be higher to offer OTA.
 # After you flash new code, this should match what you published (or stay lower until user updates).
-FIRMWARE_VERSION = "1.1.63"
+FIRMWARE_VERSION = "1.1.64"
+# Reported in /status and HTML/app so Pico vs ESP32-S3 is clear.
+BOARD_ID = "esp32s3"
 
 # ===== OTA / PLAY BUTTON (GPIO) =====
 # Same pin as force-AP at boot: long hold (3s) during startup = setup AP mode.
@@ -3276,6 +3278,15 @@ try:
             "<a href=\"/page/update\">Update</a></div>"
             "<script>try{fetch('/config-pause',{method:'POST',headers:{'Content-Type':'application/json'},"
             "body:'{}'});}catch(e){}</script>"
+            "<p id=\"fwver\">Firmware: …</p>"
+            "<script>(function(){fetch('/status').then(function(r){return r.json()}).then(function(s){"
+            "var b=s.board||'';var v=s.version||s.firmware_version||'';"
+            "var t='Controller firmware: '+(v||'(unknown)');"
+            "if(b)t+=' ('+b+')';"
+            "if(s.update_available)t+=' — New version available: '+(s.latest_version||'');"
+            "else if(v)t+=' — Up to date';"
+            "var el=document.getElementById('fwver');if(el)el.textContent=t;"
+            "}).catch(function(){});})();</script>"
             "<p>Firmware is not installed automatically. Use Install when you want an update.</p>"
             "<form method=\"post\" action=\"/start-update\"><button class=\"btn-update\" type=\"submit\">"
             "Install update</button></form>"
@@ -3416,6 +3427,15 @@ try:
             "weekend_on_weekday": int(cfg.get("weekend_on_weekday", 0)),
             "weekend_on_hour": int(cfg.get("weekend_on_hour", 6)),
             "weekend_on_minute": int(cfg.get("weekend_on_minute", 0)),
+            "firmware_version": FIRMWARE_VERSION,
+            "version": FIRMWARE_VERSION,
+            "board": BOARD_ID,
+            "update_available": bool(update_available),
+            "latest_version": (
+                str(update_info.get("version") or "")
+                if update_available and isinstance(update_info, dict)
+                else ""
+            ),
         }
         return json.dumps(out)
 
@@ -3434,14 +3454,25 @@ try:
             pass
         if "display_type" in updates:
             cfg["display_type"] = str(updates["display_type"])
+        # Blank credentials mean "leave alone" (app leaves password fields empty on load).
         if "ssid" in updates and updates["ssid"] is not None:
-            cfg["ssid"] = str(updates["ssid"]).strip()
+            _s = str(updates["ssid"]).strip()
+            if _s:
+                cfg["ssid"] = _s
         if "password" in updates and updates["password"] is not None:
-            cfg["password"] = str(updates["password"])
+            _p = str(updates["password"])
+            if _p:
+                cfg["password"] = _p
         if "ssid2" in updates and updates["ssid2"] is not None:
-            cfg["ssid2"] = str(updates["ssid2"]).strip()
-        if "password2" in updates and updates["password2"] is not None:
-            cfg["password2"] = str(updates["password2"])
+            _s2 = str(updates["ssid2"]).strip()
+            if _s2:
+                cfg["ssid2"] = _s2
+                if "password2" in updates and updates["password2"] is not None:
+                    cfg["password2"] = str(updates["password2"])
+        elif "password2" in updates and updates["password2"] is not None:
+            _p2 = str(updates["password2"])
+            if _p2 and str(cfg.get("ssid2") or "").strip():
+                cfg["password2"] = _p2
         if "led_matrix_brightness" in updates:
             cfg["led_matrix_brightness"] = float(updates["led_matrix_brightness"])
         if "led_matrix_pin" in updates:
@@ -4155,11 +4186,18 @@ try:
                 if first.startswith("GET ") and "/status" in first:
                     try:
                         touch_config_pause()
+                        _latest = ""
+                        if update_available and isinstance(update_info, dict):
+                            _latest = str(update_info.get("version") or "")
                         _st = {
                             "ok": True,
                             "name": "MarksMetarMap",
                             "mode": "run",
                             "version": FIRMWARE_VERSION,
+                            "firmware_version": FIRMWARE_VERSION,
+                            "board": BOARD_ID,
+                            "update_available": bool(update_available),
+                            "latest_version": _latest,
                             "num_leds": int(STRIP_ACTIVE_LEDS),
                             "config_pause": config_pause_remaining(),
                         }

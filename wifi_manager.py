@@ -19,6 +19,8 @@ except ImportError:
 
 # Configuration
 AP_SSID = 'MetarMap-Setup'
+# Matches main.py BOARD_ID for /status while in setup AP mode.
+BOARD_ID = "esp32s3"
 AP_PASSWORD = 'metar123'
 CONFIG_FILE = 'wifi_config.json'
 # Same file name as main.py uses for airport codes
@@ -708,10 +710,13 @@ def update_display_config_only(display_type, led_matrix_brightness, led_matrix_p
             for k in DEFAULT_SLEEP_SCHEDULE:
                 if k in sleep_schedule:
                     config[k] = sleep_schedule[k]
+        # Only write fallback when a non-blank ssid2 is provided; blank/None keeps existing.
         if ssid2 is not None:
-            config['ssid2'] = str(ssid2).strip()
-            config['password2'] = '' if password2 is None else str(password2)
-            print("Fallback WiFi updated:", config['ssid2'] or "(cleared)")
+            _s2 = str(ssid2).strip()
+            if _s2:
+                config['ssid2'] = _s2
+                config['password2'] = '' if password2 is None else str(password2)
+                print("Fallback WiFi updated:", config['ssid2'])
         with open(CONFIG_FILE, 'w') as f:
             json.dump(config, f)
         print("Display/config updated (no primary WiFi change)")
@@ -1399,10 +1404,19 @@ def get_html_update_page():
         "<title>MetarMap Update</title><style>" + _PAGE_CSS + "</style></head><body>"
         "<h1>MetarMap firmware update</h1>" + _page_nav() +
         '<div class="card">'
+        "<p id=\"fwver\">Firmware: …</p>"
+        "<script>(function(){fetch('/status').then(function(r){return r.json()}).then(function(s){"
+        "var b=s.board||'';var v=s.version||s.firmware_version||'';"
+        "var t='Controller firmware: '+(v||'(unknown in setup AP)');"
+        "if(b)t+=' ('+b+')';"
+        "if(s.update_available)t+=' — New version available: '+(s.latest_version||'');"
+        "else if(v)t+=' — Up to date';"
+        "var el=document.getElementById('fwver');if(el)el.textContent=t;"
+        "}).catch(function(){});})();</script>"
         "<p><b>Not automatic:</b> Updates are only detected at boot; nothing installs until you start it.</p>"
         "<p>When MetarMap is on home Wi-Fi, open <code>http://&lt;pico-ip&gt;:8080</code> or use the app. "
         "The device must have internet to download.</p>"
-        "<p>From this page (AP mode): Install only works if the Pico already has internet.</p>"
+        "<p>From this page (AP mode): Install only works if the board already has internet.</p>"
         '<form method="post" action="/start-update"><button type="submit">Install update now</button></form>'
         "</div></body></html>"
     )
@@ -1603,14 +1617,25 @@ def run_server(force_ap=False):
                         pass
                     if 'display_type' in updates:
                         config['display_type'] = str(updates['display_type'])
+                    # Blank credentials mean "leave alone" (app leaves password fields empty on load).
                     if 'ssid' in updates and updates['ssid'] is not None:
-                        config['ssid'] = str(updates['ssid']).strip()
+                        _s = str(updates['ssid']).strip()
+                        if _s:
+                            config['ssid'] = _s
                     if 'password' in updates and updates['password'] is not None:
-                        config['password'] = str(updates['password'])
+                        _p = str(updates['password'])
+                        if _p:
+                            config['password'] = _p
                     if 'ssid2' in updates and updates['ssid2'] is not None:
-                        config['ssid2'] = str(updates['ssid2']).strip()
-                    if 'password2' in updates and updates['password2'] is not None:
-                        config['password2'] = str(updates['password2'])
+                        _s2 = str(updates['ssid2']).strip()
+                        if _s2:
+                            config['ssid2'] = _s2
+                            if 'password2' in updates and updates['password2'] is not None:
+                                config['password2'] = str(updates['password2'])
+                    elif 'password2' in updates and updates['password2'] is not None:
+                        _p2 = str(updates['password2'])
+                        if _p2 and str(config.get('ssid2') or '').strip():
+                            config['password2'] = _p2
                     if 'led_matrix_brightness' in updates:
                         config['led_matrix_brightness'] = float(updates['led_matrix_brightness'])
                     if 'led_matrix_pin' in updates:
@@ -1864,6 +1889,10 @@ def run_server(force_ap=False):
                     "name": "MarksMetarMap",
                     "mode": "setup",
                     "version": "",
+                    "firmware_version": "",
+                    "board": BOARD_ID,
+                    "update_available": False,
+                    "latest_version": "",
                     "num_leds": _nl,
                 }).encode("utf-8")
                 conn.send("HTTP/1.1 200 OK\r\n")
